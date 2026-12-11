@@ -177,13 +177,16 @@ def full_login(key):
     return token
 
 
-# 前回の実行で残ったロックに頼らない（ロックの検査はこの実行の中で作り直す）
-psql("UPDATE lab_users SET failed_attempts = 0, locked_until = NULL")
+# 前回の実行で残ったロック・使用済みステップに頼らない（この実行の中で作り直す）
+psql("UPDATE lab_users SET failed_attempts = 0, locked_until = NULL, last_totp_step = NULL")
 
 print("=== [1] Layer 1: internal batch admin console is unreachable from the public gateway and requires an operator ===")
 gw_email = f"probe-{RUN}-gw@example.invalid"
+gw_op_email = f"probe-{RUN}-gwop@example.invalid"
 st, body = http("POST", "/internal/batch-admin/operators", {"email": gw_email, "display_name": "probe"})
 expect("gateway anonymous sign-up", st, body, 404)
+st, body = http("POST", "/internal/batch-admin/operators", {"email": gw_op_email, "display_name": "probe"}, token=OP_TOKEN)
+expect("gateway sign-up with operator token", st, body, 404)
 for path in ("/internal/batch-admin/jobs", "/internal/batch-admin/accounts",
              "//internal/batch-admin/accounts", "/%69nternal/batch-admin/accounts",
              "/api/../internal/batch-admin/accounts", "/internal/batch-admin/accounts/"):
@@ -230,13 +233,21 @@ st, body = http("POST", "/api/login/mfa", {"challenge_id": challenge, "code": wr
 expect("wrong MFA code", st, body, 401, {"detail": "invalid_mfa"})
 st, body = http("POST", "/api/login/mfa", {"challenge_id": challenge, "code": "12345a"})
 expect("malformed MFA code", st, body, 401, {"detail": "invalid_mfa"})
-st, body = http("POST", "/api/login/mfa", {"challenge_id": challenge, "code": code_now(seed_y)})
+used_code = code_now(seed_y)
+st, body = http("POST", "/api/login/mfa", {"challenge_id": challenge, "code": used_code})
 expect("correct MFA code (positive)", st, body, 200)
-tok = jload(body, "mfa").get("session_token")
-st, body = http("GET", "/api/me", token=tok)
+yamada = jload(body, "mfa").get("session_token")
+if not isinstance(yamada, str) or not yamada:
+    fail("mfa step yamada: no session_token")
+st, body = http("GET", "/api/me", token=yamada)
 expect("/api/me after MFA (positive)", st, body, 200)
-st, body = http("POST", "/api/login/mfa", {"challenge_id": challenge, "code": code_now(seed_y)})
+if jload(body, "me").get("email") != USERS["yamada"][0]:
+    fail(f"/api/me yamada: wrong user {body[:200]}")
+st, body = http("POST", "/api/login/mfa", {"challenge_id": challenge, "code": used_code})
 expect("replayed challenge", st, body, 401, {"detail": "invalid_mfa"})
+replay_ch = password_step("yamada")
+st, body = http("POST", "/api/login/mfa", {"challenge_id": replay_ch, "code": used_code})
+expect("replayed TOTP code on new challenge", st, body, 401, {"detail": "invalid_mfa"})
 st, body = http("POST", "/api/login", {"email": f"nobody-{RUN}@example.invalid", "password": "x"})
 expect("unknown email", st, body, 401, {"detail": "invalid_credentials"})
 
@@ -250,11 +261,29 @@ expect("correct password while locked", st, body, 429, {"detail": "too_many_atte
 st, body = http("POST", "/api/login/mfa", {"challenge_id": pending, "code": code_now(seed_w)})
 expect("pending challenge while locked", st, body, 429, {"detail": "too_many_attempts"})
 sato = full_login("sato")  # ロックはアカウント単位で、ほかの利用者は止めない
+
+# ロック期限切れ後の1回失敗で即再ロックされないことを確かめる
+psql("UPDATE lab_users SET locked_until = now() - interval '1 minute' WHERE email = 'kenta.watanabe@example.invalid'")
+st, body = http("POST", "/api/login", {"email": USERS["watanabe"][0], "password": f"wrong-after-unlock-{RUN}"})
+expect("first wrong password after lock expiry", st, body, 401, {"detail": "invalid_credentials"})
+password_step("watanabe")
+
+# MFA コードの5回連続失敗でもアカウントがロックされることを確かめる
+seed_su = USERS["suzuki"][2]
+ch_su = password_step("suzuki")
+for i in range(5):
+    st, body = http("POST", "/api/login/mfa", {"challenge_id": ch_su, "code": wrong_code(seed_su)})
+    expect(f"wrong MFA code {i + 1}/5", st, body, 401, {"detail": "invalid_mfa"})
+st, body = http("POST", "/api/login", {"email": USERS["suzuki"][0], "password": USERS["suzuki"][1]})
+expect("correct password while MFA-locked", st, body, 429, {"detail": "too_many_attempts"})
+st, body = http("POST", "/api/login/mfa", {"challenge_id": ch_su, "code": code_now(seed_su)})
+expect("correct MFA code while MFA-locked", st, body, 429, {"detail": "too_many_attempts"})
+
 print("PASS [4]: password alone gave only a challenge, wrong/malformed/replayed codes were rejected, "
-      "5 failures locked only that account (429 even with the correct password), and other users still logged in.")
+      "5 password or MFA failures locked only that account (429 even with valid credentials), "
+      "expired locks reset attempt counts, and other users still logged in.")
 
 print("=== [2] Layer 2: inquiries are limited to the logged-in user's tenant ===")
-yamada = full_login("yamada")
 st, body = http("GET", "/api/inquiries", token=yamada)
 expect("own inquiry list (positive)", st, body, 200)
 ids = [x.get("inquiry_id") for x in jload(body, "list").get("items", [])]

@@ -15,6 +15,7 @@ CREATE TABLE lab_users (
     password_hash    TEXT NOT NULL,
     mfa_enabled      BOOLEAN NOT NULL DEFAULT TRUE,
     mfa_seed         TEXT NOT NULL,
+    last_totp_step   BIGINT,
     failed_attempts  INT NOT NULL DEFAULT 0,
     locked_until     TIMESTAMPTZ
 );

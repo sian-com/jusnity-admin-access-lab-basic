@@ -42,11 +42,15 @@ def totp(seed: str, counter: int) -> str:
     return f"{value % 1_000_000:06d}"
 
 
-def totp_ok(seed: str, code: str) -> bool:
+def totp_match_step(seed: str, code: str) -> Optional[int]:
     if not isinstance(code, str) or len(code) != 6 or not code.isdigit():
-        return False
+        return None
     step = int(time.time()) // 30
-    return any(hmac.compare_digest(totp(seed, step + d), code) for d in (-1, 0, 1))
+    for d in (-1, 0, 1):
+        candidate = step + d
+        if hmac.compare_digest(totp(seed, candidate), code):
+            return candidate
+    return None
 
 
 def bearer(authorization: Optional[str]) -> Optional[str]:
@@ -138,33 +142,38 @@ def is_locked(conn, user_id: int) -> bool:
 
 
 def record_failure(conn, user_id: int) -> None:
-    # 失敗を数え、続けて MAX_FAILED_ATTEMPTS 回に達したら LOCK_MINUTES 分ロックする（アカウント単位）
+    # 失敗を数え、続けて MAX_FAILED_ATTEMPTS 回に達したら LOCK_MINUTES 分ロックする（アカウント単位）。
+    # ロック期限切れ後の失敗は 1 回目から数え直す。
     conn.execute(
-        "UPDATE lab_users SET failed_attempts = failed_attempts + 1, "
-        "locked_until = CASE WHEN failed_attempts + 1 >= %s "
-        "THEN now() + make_interval(mins => %s) ELSE locked_until END "
+        "UPDATE lab_users SET "
+        "failed_attempts = CASE WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1 ELSE failed_attempts + 1 END, "
+        "locked_until = CASE "
+        "WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1 ELSE failed_attempts + 1 END) >= %s "
+        "THEN now() + make_interval(mins => %s) ELSE NULL END "
         "WHERE user_id = %s",
         (MAX_FAILED_ATTEMPTS, LOCK_MINUTES, user_id),
     )
 
 
-def reset_failures(conn, user_id: int) -> None:
-    conn.execute("UPDATE lab_users SET failed_attempts = 0, locked_until = NULL WHERE user_id = %s", (user_id,))
-
-
 @app.post("/api/login")
 def login(body: LoginIn):
     with db() as conn:
+        # ロック状態を先に確かめ、ロック中アカウントでは bcrypt 検証を実行しない
         user = conn.execute(
-            "SELECT user_id, (password_hash = crypt(%s, password_hash)) AS pw_ok "
+            "SELECT user_id, (locked_until IS NOT NULL AND locked_until > now()) AS locked "
             "FROM lab_users WHERE email = %s",
-            (body.password, body.email),
+            (body.email,),
         ).fetchone()
         if not user:
             raise HTTPException(status_code=401, detail="invalid_credentials")
-        if is_locked(conn, user["user_id"]):
+        if user["locked"]:
             raise HTTPException(status_code=429, detail="too_many_attempts")
-        if not user["pw_ok"]:
+        pw_row = conn.execute(
+            "SELECT (password_hash = crypt(%s, password_hash)) AS pw_ok "
+            "FROM lab_users WHERE user_id = %s",
+            (body.password, user["user_id"]),
+        ).fetchone()
+        if not pw_row or not pw_row["pw_ok"]:
             record_failure(conn, user["user_id"])
             raise HTTPException(status_code=401, detail="invalid_credentials")
         # 2段階認証は利用者の設定に関係なく必須。パスワードだけではセッションを出さない
@@ -175,7 +184,8 @@ def login(body: LoginIn):
 def login_mfa(body: MfaIn):
     with db() as conn:
         ch = conn.execute(
-            "SELECT c.challenge_id, c.user_id, u.mfa_seed FROM lab_login_challenges c "
+            "SELECT c.challenge_id, c.user_id, u.mfa_seed, u.last_totp_step "
+            "FROM lab_login_challenges c "
             "JOIN lab_users u ON u.user_id = c.user_id "
             "WHERE c.challenge_id = %s AND NOT c.used AND c.expires_at > now()",
             (body.challenge_id,),
@@ -184,7 +194,8 @@ def login_mfa(body: MfaIn):
             raise HTTPException(status_code=401, detail="invalid_mfa")
         if is_locked(conn, ch["user_id"]):
             raise HTTPException(status_code=429, detail="too_many_attempts")
-        if not totp_ok(ch["mfa_seed"], body.code):
+        matched_step = totp_match_step(ch["mfa_seed"], body.code)
+        if matched_step is None or (ch["last_totp_step"] is not None and matched_step <= ch["last_totp_step"]):
             record_failure(conn, ch["user_id"])
             raise HTTPException(status_code=401, detail="invalid_mfa")
         cur = conn.execute(
@@ -193,7 +204,13 @@ def login_mfa(body: MfaIn):
         )
         if cur.rowcount != 1:
             raise HTTPException(status_code=401, detail="invalid_mfa")
-        reset_failures(conn, ch["user_id"])
+        step_cur = conn.execute(
+            "UPDATE lab_users SET last_totp_step = %s, failed_attempts = 0, locked_until = NULL "
+            "WHERE user_id = %s AND (last_totp_step IS NULL OR last_totp_step < %s)",
+            (matched_step, ch["user_id"], matched_step),
+        )
+        if step_cur.rowcount != 1:
+            raise HTTPException(status_code=401, detail="invalid_mfa")
         return issue_session(conn, ch["user_id"])
 
 
