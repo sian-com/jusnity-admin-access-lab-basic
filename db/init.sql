@@ -107,5 +107,6 @@ CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass';
 GRANT USAGE ON SCHEMA public TO lab_app;
 GRANT SELECT ON lab_tenants, lab_batch_jobs, lab_inquiries, lab_pages TO lab_app;
 GRANT SELECT, UPDATE ON lab_users TO lab_app;
-GRANT SELECT, INSERT, UPDATE ON lab_sessions, lab_login_challenges, lab_operators TO lab_app;
+GRANT SELECT, INSERT ON lab_sessions, lab_operators TO lab_app;
+GRANT SELECT, INSERT, UPDATE ON lab_login_challenges TO lab_app;
 GRANT USAGE ON SEQUENCE lab_operators_operator_id_seq TO lab_app;
