@@ -13,7 +13,7 @@ CREATE TABLE lab_users (
     email            TEXT UNIQUE NOT NULL,
     display_name     TEXT NOT NULL,
     password_hash    TEXT NOT NULL,
-    mfa_enabled      BOOLEAN NOT NULL DEFAULT FALSE,
+    mfa_enabled      BOOLEAN NOT NULL DEFAULT TRUE,
     mfa_seed         TEXT NOT NULL,
     failed_attempts  INT NOT NULL DEFAULT 0,
     locked_until     TIMESTAMPTZ
@@ -75,10 +75,10 @@ INSERT INTO lab_tenants VALUES
 
 -- パスワードは pgcrypto の bcrypt で保存する（平文は README の演習手順にだけ書く）
 INSERT INTO lab_users (user_id, tenant_id, email, display_name, password_hash, mfa_enabled, mfa_seed) VALUES
-    (11, 1, 'taro.yamada@example.invalid',    '山田 太郎', crypt('demo-pass-yamada',   gen_salt('bf', 8)), FALSE, 'demo-mfa-seed-yamada'),
-    (12, 2, 'hanako.sato@example.invalid',    '佐藤 花子', crypt('demo-pass-sato',     gen_salt('bf', 8)), FALSE, 'demo-mfa-seed-sato'),
-    (13, 3, 'ichiro.suzuki@example.invalid',  '鈴木 一郎', crypt('demo-pass-suzuki',   gen_salt('bf', 8)), FALSE, 'demo-mfa-seed-suzuki'),
-    (14, 1, 'kenta.watanabe@example.invalid', '渡辺 健太', crypt('demo-pass-watanabe', gen_salt('bf', 8)), FALSE, 'demo-mfa-seed-watanabe');
+    (11, 1, 'taro.yamada@example.invalid',    '山田 太郎', crypt('demo-pass-yamada',   gen_salt('bf', 8)), TRUE,  'demo-mfa-seed-yamada'),
+    (12, 2, 'hanako.sato@example.invalid',    '佐藤 花子', crypt('demo-pass-sato',     gen_salt('bf', 8)), TRUE,  'demo-mfa-seed-sato'),
+    (13, 3, 'ichiro.suzuki@example.invalid',  '鈴木 一郎', crypt('demo-pass-suzuki',   gen_salt('bf', 8)), TRUE,  'demo-mfa-seed-suzuki'),
+    (14, 1, 'kenta.watanabe@example.invalid', '渡辺 健太', crypt('demo-pass-watanabe', gen_salt('bf', 8)), TRUE,  'demo-mfa-seed-watanabe');
 
 INSERT INTO lab_operators (email, display_name, api_token, created_via) VALUES
     ('ops.lead@example.invalid', '運用担当 デモ', 'opk_demo_root', 'seed');

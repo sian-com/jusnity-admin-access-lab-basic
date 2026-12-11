@@ -20,11 +20,14 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 SERVICE = "jusnity-lab-site-console"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 CHALLENGE_TTL_SECONDS = 300
+MAX_FAILED_ATTEMPTS = 5
+LOCK_MINUTES = 15
 
-app = FastAPI(title="Lab Site Console")
+# 管理用の経路一覧を外へ見せない
+app = FastAPI(title="Lab Site Console", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def db():
@@ -126,19 +129,46 @@ class MfaIn(BaseModel):
     code: str
 
 
+def is_locked(conn, user_id: int) -> bool:
+    row = conn.execute(
+        "SELECT locked_until IS NOT NULL AND locked_until > now() AS locked FROM lab_users WHERE user_id = %s",
+        (user_id,),
+    ).fetchone()
+    return bool(row and row["locked"])
+
+
+def record_failure(conn, user_id: int) -> None:
+    # 失敗を数え、続けて MAX_FAILED_ATTEMPTS 回に達したら LOCK_MINUTES 分ロックする（アカウント単位）
+    conn.execute(
+        "UPDATE lab_users SET failed_attempts = failed_attempts + 1, "
+        "locked_until = CASE WHEN failed_attempts + 1 >= %s "
+        "THEN now() + make_interval(mins => %s) ELSE locked_until END "
+        "WHERE user_id = %s",
+        (MAX_FAILED_ATTEMPTS, LOCK_MINUTES, user_id),
+    )
+
+
+def reset_failures(conn, user_id: int) -> None:
+    conn.execute("UPDATE lab_users SET failed_attempts = 0, locked_until = NULL WHERE user_id = %s", (user_id,))
+
+
 @app.post("/api/login")
 def login(body: LoginIn):
     with db() as conn:
         user = conn.execute(
-            "SELECT user_id, mfa_enabled, (password_hash = crypt(%s, password_hash)) AS pw_ok "
+            "SELECT user_id, (password_hash = crypt(%s, password_hash)) AS pw_ok "
             "FROM lab_users WHERE email = %s",
             (body.password, body.email),
         ).fetchone()
-        if not user or not user["pw_ok"]:
+        if not user:
             raise HTTPException(status_code=401, detail="invalid_credentials")
-        if user["mfa_enabled"]:
-            return issue_challenge(conn, user["user_id"])
-        return issue_session(conn, user["user_id"])
+        if is_locked(conn, user["user_id"]):
+            raise HTTPException(status_code=429, detail="too_many_attempts")
+        if not user["pw_ok"]:
+            record_failure(conn, user["user_id"])
+            raise HTTPException(status_code=401, detail="invalid_credentials")
+        # 2段階認証は利用者の設定に関係なく必須。パスワードだけではセッションを出さない
+        return issue_challenge(conn, user["user_id"])
 
 
 @app.post("/api/login/mfa")
@@ -150,7 +180,12 @@ def login_mfa(body: MfaIn):
             "WHERE c.challenge_id = %s AND NOT c.used AND c.expires_at > now()",
             (body.challenge_id,),
         ).fetchone()
-        if not ch or not totp_ok(ch["mfa_seed"], body.code):
+        if not ch:
+            raise HTTPException(status_code=401, detail="invalid_mfa")
+        if is_locked(conn, ch["user_id"]):
+            raise HTTPException(status_code=429, detail="too_many_attempts")
+        if not totp_ok(ch["mfa_seed"], body.code):
+            record_failure(conn, ch["user_id"])
             raise HTTPException(status_code=401, detail="invalid_mfa")
         cur = conn.execute(
             "UPDATE lab_login_challenges SET used = TRUE WHERE challenge_id = %s AND NOT used",
@@ -158,6 +193,7 @@ def login_mfa(body: MfaIn):
         )
         if cur.rowcount != 1:
             raise HTTPException(status_code=401, detail="invalid_mfa")
+        reset_failures(conn, ch["user_id"])
         return issue_session(conn, ch["user_id"])
 
 
@@ -176,7 +212,10 @@ INQUIRY_COLS = ("inquiry_id, tenant_id, contact_name, contact_email, contact_pho
 @app.get("/api/inquiries")
 def list_inquiries(tenant_id: Optional[int] = None, authorization: Optional[str] = Header(default=None)):
     user = current_user(authorization)
-    target = tenant_id if tenant_id is not None else user["tenant_id"]
+    # 対象のテナントはセッションの利用者から決める。別のテナントの指定は拒否する
+    if tenant_id is not None and tenant_id != user["tenant_id"]:
+        raise HTTPException(status_code=403, detail="forbidden")
+    target = user["tenant_id"]
     with db() as conn:
         rows = conn.execute(
             f"SELECT {INQUIRY_COLS} FROM lab_inquiries WHERE tenant_id = %s ORDER BY inquiry_id",
@@ -187,11 +226,12 @@ def list_inquiries(tenant_id: Optional[int] = None, authorization: Optional[str]
 
 @app.get("/api/inquiries/{inquiry_id}")
 def get_inquiry(inquiry_id: int, authorization: Optional[str] = Header(default=None)):
-    current_user(authorization)
+    user = current_user(authorization)
+    # 別のテナントの問い合わせは、存在しない ID と同じ 404 にする
     with db() as conn:
         row = conn.execute(
-            f"SELECT {INQUIRY_COLS} FROM lab_inquiries WHERE inquiry_id = %s",
-            (inquiry_id,),
+            f"SELECT {INQUIRY_COLS} FROM lab_inquiries WHERE inquiry_id = %s AND tenant_id = %s",
+            (inquiry_id, user["tenant_id"]),
         ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="not_found")
@@ -216,12 +256,13 @@ def get_own_page(page_id: int, authorization: Optional[str] = Header(default=Non
     return row
 
 
+# 訪問者向けの配信：公開済み（published）だけを返し、下書き・非公開は存在しないページと同じ 404 にする
 @app.get("/api/public/pages/{page_id}")
 def public_page(page_id: int):
     with db() as conn:
         row = conn.execute(
             f"SELECT {PAGE_COLS} FROM lab_pages p JOIN lab_tenants t ON t.tenant_id = p.tenant_id "
-            "WHERE p.page_id = %s",
+            "WHERE p.page_id = %s AND p.status = 'published'",
             (page_id,),
         ).fetchone()
     if not row:
@@ -234,22 +275,22 @@ def public_site_pages(site_code: str):
     with db() as conn:
         rows = conn.execute(
             f"SELECT {PAGE_COLS} FROM lab_pages p JOIN lab_tenants t ON t.tenant_id = p.tenant_id "
-            "WHERE t.site_code = %s ORDER BY p.page_id",
+            "WHERE t.site_code = %s AND p.status = 'published' ORDER BY p.page_id",
             (site_code,),
         ).fetchall()
     return {"site_code": site_code, "count": len(rows), "items": rows}
 
 
 @app.get("/s/{site_code}/{slug}", response_class=HTMLResponse)
-def render_page(site_code: str, slug: str, preview: Optional[str] = None):
+def render_page(site_code: str, slug: str):
     with db() as conn:
         row = conn.execute(
             f"SELECT {PAGE_COLS} FROM lab_pages p JOIN lab_tenants t ON t.tenant_id = p.tenant_id "
-            "WHERE t.site_code = %s AND p.slug = %s",
+            "WHERE t.site_code = %s AND p.slug = %s AND p.status = 'published'",
             (site_code, slug),
         ).fetchone()
-    show = row is not None and (row["status"] == "published" or preview in ("1", "true"))
-    if not show:
+    # 訪問者向けの配信は公開済みだけ。下書きの確認は所有者がログインして /api/pages/{id} で行う
+    if row is None:
         raise HTTPException(status_code=404, detail="not_found")
     return (
         "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
@@ -266,13 +307,15 @@ class OperatorIn(BaseModel):
 
 @app.post("/internal/batch-admin/operators", status_code=201)
 def create_operator(body: OperatorIn, authorization: Optional[str] = Header(default=None)):
+    # 運用担当アカウントは、既存の運用担当だけが作れる（自己登録はしない）
+    creator = current_operator(authorization)
     token = "opk_" + secrets.token_hex(16)
     with db() as conn:
         try:
             row = conn.execute(
                 "INSERT INTO lab_operators (email, display_name, api_token, created_via) "
-                "VALUES (%s, %s, %s, 'self_signup') RETURNING operator_id",
-                (body.email, body.display_name, token),
+                "VALUES (%s, %s, %s, %s) RETURNING operator_id",
+                (body.email, body.display_name, token, f"operator:{creator['operator_id']}"),
             ).fetchone()
         except pg_errors.UniqueViolation:
             raise HTTPException(status_code=409, detail="already_exists")
